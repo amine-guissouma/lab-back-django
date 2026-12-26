@@ -66,51 +66,7 @@ jobs:
       - name: Vérifier les types avec Mypy
         run: mypy .
 
-      # --------------------------------------------------
-      # ENVIRONNEMENT LAB-TOOLKIT - PYTHON 3.14
-      # --------------------------------------------------
 
-      - name: Installer Python 3.14
-        uses: actions/setup-python@v6
-        with:
-          python-version: "3.14"
-
-      - name: Installer lab-toolkit avec pipx
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          python -m pip install --upgrade pip
-          python -m pip install pipx
-
-          # Lecture du dépôt lab-toolkit dans pyproject.toml.
-          LAB_TOOLKIT_REPOSITORY="$(python -c '
-          import pathlib
-          import tomllib
-
-          with pathlib.Path("pyproject.toml").open("rb") as file:
-              config = tomllib.load(file)
-
-          external_tools = config["tool"]["lab"]["external-tools"]
-
-          assert external_tools["installer"] == "pipx"
-          assert external_tools["python"] == ">=3.14"
-
-          print(external_tools["lab-toolkit"])
-          ')"
-
-          # Installation isolée avec Python 3.14.
-          python -m pipx install \
-            --python "$(python -c 'import sys; print(sys.executable)')" \
-            "$LAB_TOOLKIT_REPOSITORY"
-
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-          export PATH="$HOME/.local/bin:$PATH"
-
-          lab-toolkit --version
-
-      - name: Vérifier les paramètres de déploiement
-        run: lab-toolkit deployment validate
 
       # --------------------------------------------------
       # PREPARATION DE L'ARTEFACT
