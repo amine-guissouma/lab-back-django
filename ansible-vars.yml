@@ -1,0 +1,50 @@
+
+# -----------------------------------------------------
+# general
+# -----------------------------------------------------
+
+project_prefix: "/var/www/labs"
+app_type: django
+app_name: lab_back_django
+app_experience: socle
+
+# -----------------------------------------------------
+# nginx.conf
+# -----------------------------------------------------
+url_prefix: /socle/
+
+# -----------------------------------------------------
+# gunicorn.service
+# -----------------------------------------------------
+# "/var/www/labs/lab-back-django/socle"
+project_root: "{{ project_prefix }}/{{ app_name }}/{{ app_experience }}"
+
+app_user: deployer
+
+app_group: www-data
+
+virtualenv_path: "/var/www/labs/{{ app_name }}/{{ app_experience }}/venv"
+
+env_file: "/var/www/labs/{{ app_name }}/{{ app_experience }}/.env"
+
+
+gunicorn_workers: 3
+
+django_wsgi_module: project.wsgi
+
+
+# gunicorn.service | nginx.conf
+backend_host: 127.0.0.1
+backend_port: 8010
+
+
+# -----------------------------------------------------
+# DJANGO conf .env
+# -----------------------------------------------------
+django_debug: "False"
+
+django_allowed_hosts:
+  - exemple.fr
+  - localhost
+
+django_database_url: "A_CONFIGURER"

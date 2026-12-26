@@ -17,7 +17,7 @@ on:
 jobs:
 
   # ======================================================
-  # CI - VÉRIFICATION ET PRÉPARATION
+  # CI - VERIFICATION ET PREPARATION
   # ======================================================
 
   ci:
@@ -25,6 +25,7 @@ jobs:
     runs-on: self-hosted
 
     steps:
+
       - name: Récupérer le code
         uses: actions/checkout@v6
 
@@ -112,8 +113,24 @@ jobs:
         run: lab-toolkit deployment validate
 
       # --------------------------------------------------
-      # PRÉPARATION DE L'ARTEFACT
+      # PREPARATION DE L'ARTEFACT
       # --------------------------------------------------
+
+      - name: Vérifier les fichiers nécessaires
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          test -f manage.py
+          test -f pyproject.toml
+          test -f ansible-vars.yml
+
+          git ls-files --error-unmatch ansible-vars.yml >/dev/null
+
+          if git ls-files --error-unmatch .env >/dev/null 2>&1; then
+            echo "Erreur : .env ne doit pas être versionné."
+            exit 1
+          fi
 
       - name: Préparer l'artefact backend
         shell: bash
@@ -132,18 +149,24 @@ jobs:
           retention-days: 7
 
   # ======================================================
-  # DÉPLOIEMENT
+  # CD - DEPLOIEMENT DJANGO
   # ======================================================
 
   deploy:
-    name: Déployer sur la VM Deploy
+    name: Déploiement sur VM Deploy
     needs: ci
     if: github.event_name != 'pull_request'
     runs-on: self-hosted
 
     steps:
+
+      # --------------------------------------------------
+      # RECUPERATION DU PROJET
+      # --------------------------------------------------
+
       - name: Récupérer le code
         uses: actions/checkout@v6
+
       - name: Télécharger l'artefact backend
         uses: actions/download-artifact@v5
         with:
@@ -151,7 +174,19 @@ jobs:
           path: artifact/
 
       # --------------------------------------------------
-      # CONFIGURATION SSH
+      # PYTHON POUR LECTURE DE ANSIBLE-VARS
+      # --------------------------------------------------
+
+      - name: Installer Python 3.12
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Installer PyYAML
+        run: python -m pip install PyYAML
+
+      # --------------------------------------------------
+      # PREPARATION DES ACCES SSH
       # --------------------------------------------------
 
       - name: Préparer les accès SSH
@@ -161,6 +196,9 @@ jobs:
           DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
         run: |
           set -euo pipefail
+
+          : "${DEPLOY_SSH_KEY:?Clé SSH manquante}"
+          : "${DEPLOY_KNOWN_HOSTS:?Known hosts manquant}"
 
           KEY_FILE="$RUNNER_TEMP/deploy_key"
           KNOWN_HOSTS_FILE="$RUNNER_TEMP/deploy_known_hosts"
@@ -172,30 +210,81 @@ jobs:
           chmod 600 "$KNOWN_HOSTS_FILE"
 
       # --------------------------------------------------
-      # TRANSFERT ET DÉPLOIEMENT
+      # DETERMINER LE REPERTOIRE DE DEPLOIEMENT
       # --------------------------------------------------
 
-      - name: Transférer et déployer le backend
+      - name: Déterminer le répertoire de déploiement
+        id: deployment
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python - <<'PY'
+          import os
+          import pathlib
+          import yaml
+
+          with pathlib.Path("ansible-vars.yml").open() as file:
+              config = yaml.safe_load(file)
+
+          required = [
+              "project_prefix",
+              "app_name",
+              "app_experience",
+          ]
+
+          for key in required:
+              if not config.get(key):
+                  raise SystemExit(
+                      f"Variable obligatoire manquante : {key}"
+                  )
+
+          project_dir = (
+              pathlib.PurePosixPath(config["project_prefix"])
+              / config["app_name"]
+              / config["app_experience"]
+          )
+
+          if not project_dir.is_absolute():
+              raise SystemExit(
+                  "Le répertoire de déploiement doit être absolu."
+              )
+
+          if ".." in project_dir.parts or "'" in str(project_dir):
+              raise SystemExit(
+                  "Chemin de déploiement non autorisé."
+              )
+
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              output.write(f"remote_dir={project_dir}\n")
+
+          print(f"Répertoire distant : {project_dir}")
+          PY
+
+      # ==================================================
+      # PHASE 1 - COPIE DU PROJET VERS VM DEPLOY
+      # ==================================================
+
+      - name: Déployer les fichiers sur VM Deploy
         shell: bash
         env:
           DEPLOY_HOST: ${{ vars.DEPLOY_HOST }}
           DEPLOY_USER: ${{ vars.DEPLOY_USER }}
           REMOTE_DIR: ${{ steps.deployment.outputs.remote_dir }}
-          DEPLOY_SERVICE: ${{ vars.DEPLOY_SERVICE }}
         run: |
           set -euo pipefail
 
           KEY_FILE="$RUNNER_TEMP/deploy_key"
           KNOWN_HOSTS_FILE="$RUNNER_TEMP/deploy_known_hosts"
-          ARCHIVE="backend-app.tar.gz"
-          REMOTE_ARCHIVE="/tmp/$ARCHIVE"
 
-          test -n "$DEPLOY_HOST"
-          test -n "$DEPLOY_USER"
-          test -n "$REMOTE_DIR"
-          test -n "$DEPLOY_SERVICE"
-          test -f "artifact/$ARCHIVE"
+          REMOTE_ARCHIVE="/tmp/backend-app-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.tar.gz"
+          : "${DEPLOY_HOST:?DEPLOY_HOST manquant}"
+          : "${DEPLOY_USER:?DEPLOY_USER manquant}"
+          : "${REMOTE_DIR:?REMOTE_DIR manquant}"
 
+          test -f artifact/backend-app.tar.gz
+
+          # Options de connexion SSH.
           SSH_OPTIONS=(
             -i "$KEY_FILE"
             -o IdentitiesOnly=yes
@@ -204,62 +293,51 @@ jobs:
             -o "UserKnownHostsFile=$KNOWN_HOSTS_FILE"
           )
 
-          # Transfert de l'artefact.
+          # Création du répertoire applicatif.
+          ssh "${SSH_OPTIONS[@]}" \
+            "$DEPLOY_USER@$DEPLOY_HOST" \
+            "mkdir -p '$REMOTE_DIR'"
+
+          # Transfert de l'archive Django.
           scp "${SSH_OPTIONS[@]}" \
-            "artifact/$ARCHIVE" \
+            artifact/backend-app.tar.gz \
             "$DEPLOY_USER@$DEPLOY_HOST:$REMOTE_ARCHIVE"
 
-          # Installation et redémarrage sur le serveur.
-          ssh "${SSH_OPTIONS[@]}" "$DEPLOY_USER@$DEPLOY_HOST" \
-            "bash -s -- '$REMOTE_DIR' '$DEPLOY_SERVICE' '$REMOTE_ARCHIVE'" <<'REMOTE'
+          # Extraction du projet sur VM Deploy.
+          ssh "${SSH_OPTIONS[@]}" \
+            "$DEPLOY_USER@$DEPLOY_HOST" \
+            "tar -xzf '$REMOTE_ARCHIVE' -C '$REMOTE_DIR' &&
+             test -f '$REMOTE_DIR/manage.py' &&
+             rm -f '$REMOTE_ARCHIVE'"
+
+          echo "Projet Django transféré avec succès."
+          echo "Destination : $REMOTE_DIR"
+
+      # ==================================================
+      # PHASE 2 - CONFIGURATION AVEC LAB INFRASTRUCTURE
+      # ==================================================
+
+      - name: Mettre en place l'application avec Lab Infrastructure
+        shell: bash
+        run: |
           set -euo pipefail
 
-          REMOTE_DIR="$1"
-          DEPLOY_SERVICE="$2"
-          REMOTE_ARCHIVE="$3"
+          # Chemin du fichier de variables Ansible.
+          VARS_FILE="$GITHUB_WORKSPACE/ansible-vars.yml"
 
-          mkdir -p "$REMOTE_DIR"
+          # Vérification du fichier de variables.
+          test -f "$VARS_FILE"
 
-          tar -xzf "$REMOTE_ARCHIVE" -C "$REMOTE_DIR"
+          echo "----------------------------------------"
+          echo "Lancement de Lab Infrastructure"
+          echo "Commande : deploy-django"
+          echo "Variables : $VARS_FILE"
+          echo "----------------------------------------"
 
-          cd "$REMOTE_DIR"
+          # Lancement du déploiement avec Ansible.
+          deploy-django "$VARS_FILE"
 
-          # Environnement virtuel de production.
-          python3 -m venv .venv
-
-          .venv/bin/python -m pip install --upgrade pip
-
-          # Installation des dépendances obligatoires
-          # directement depuis pyproject.toml.
-          .venv/bin/python - <<'PY'
-          import pathlib
-          import subprocess
-          import sys
-          import tomllib
-
-          with pathlib.Path("pyproject.toml").open("rb") as file:
-              config = tomllib.load(file)
-
-          dependencies = config["project"].get("dependencies", [])
-
-          subprocess.check_call([
-              sys.executable,
-              "-m",
-              "pip",
-              "install",
-              *dependencies,
-          ])
-          PY
-
-          # Opérations Django.
-          .venv/bin/python manage.py migrate --noinput
-          .venv/bin/python manage.py collectstatic --noinput
-
-          # Redémarrage du service Django.
-          sudo systemctl restart "$DEPLOY_SERVICE"
-
-          rm -f "$REMOTE_ARCHIVE"
-          REMOTE
+          echo "Lab Infrastructure a terminé le déploiement."
 
       # --------------------------------------------------
       # NETTOYAGE
@@ -271,3 +349,4 @@ jobs:
         run: |
           rm -f "$RUNNER_TEMP/deploy_key"
           rm -f "$RUNNER_TEMP/deploy_known_hosts"
+          rm -rf artifact/
