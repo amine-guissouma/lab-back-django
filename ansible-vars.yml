@@ -5,7 +5,7 @@
 
 project_prefix: "/var/www/labs"
 app_type: django
-app_name: lab_back_django
+app_name: lab-back-django
 app_experience: socle
 
 # -----------------------------------------------------
